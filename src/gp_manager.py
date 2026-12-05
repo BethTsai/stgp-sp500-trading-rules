@@ -13,7 +13,7 @@ import gc
 from multiprocessing import Pool
 from collections import defaultdict
 from deap import base, creator, tools, gp
-from src.primitives import create_primitive_set
+from src.primitives import build_pset, tree_mode, tree_max_depth
 
 # 每個子進程各自持有的 Evaluator 與算子集 (由 init_worker 建立；Windows 的 spawn 模式也適用)
 WORKER_EVALUATOR = None
@@ -31,11 +31,11 @@ def init_worker(config, seed):
 
     from src.data_provider import DataProvider
     from src.evaluator_moo import MOOFitnessEvaluator
-    from src.primitives import create_primitive_set
+    from src.primitives import build_pset
 
     dp = DataProvider(config=config, mode='train')
     WORKER_EVALUATOR = MOOFitnessEvaluator(data_provider=dp, config=config)
-    WORKER_PSET = create_primitive_set(dp.feature_cols, config['features']['erc_range'])
+    WORKER_PSET = build_pset(config, dp.feature_cols)
     gc.collect()
 
 def worker_evaluate(args):
@@ -89,6 +89,13 @@ def custom_mixed_mutation(individual, pset, expr_mut):
         return gp.mutNodeReplacement(individual, pset=pset)
     else:
         return gp.mutUniform(individual, expr=expr_mut, pset=pset)
+
+def stvgp_mixed_mutation(individual, pset, generator):
+    """同 custom_mixed_mutation，但子樹替換改用 STVGP 的生成器。"""
+    if random.random() < 0.5:
+        return gp.mutNodeReplacement(individual, pset=pset)
+    from src.stvgp.generator import mut_subtree
+    return mut_subtree(individual, generator, min_=0, max_=2)
 
 def custom_varOr(mode, population, toolbox, lambda_, cxpb, mutpb):
     """
@@ -189,6 +196,8 @@ class GPManager:
         if self.champion_rule not in ('val', 'min_train_val'):
             raise ValueError(f"evolution.champion_rule 不支援: {self.champion_rule}")
         self.val_cache = {}   # str(個體) -> val 分數 (Val 是確定性的，菁英每代重複出現不必重算)
+        # 兩種冠軍規則各自的歷史最佳 {規則: (分數, 個體)}：只做記錄，冠軍與 early stopping 仍只看 champion_rule
+        self.champions = {rule: (-float('inf'), None) for rule in ('val', 'min_train_val')}
 
         # 存活選擇去重 (單目標)：避免重複個體佔滿族群、降低多樣性
         self.mode = obj_mode
@@ -214,13 +223,13 @@ class GPManager:
 
         evo_cfg = self.config.get('evolution', {})
         mode = evo_cfg.get('objective_mode', 'single')
-        max_depth = evo_cfg.get('max_depth', 7)
+        max_depth = tree_max_depth(self.config)
         init_min = evo_cfg.get('init_min', 2)
         init_max = evo_cfg.get('init_max', 4)
 
         feature_cols = self.evaluator.dp.feature_cols
-        erc_range = self.config['features'].get('erc_range', [-100.0, 100.0])
-        self.pset = create_primitive_set(feature_cols, erc_range)
+        self.pset = build_pset(self.config, feature_cols)
+        self.tree_mode = tree_mode(self.config)
 
         weight_list = evo_cfg.get('weights', [1.0])
         weight_tuple = tuple(weight_list)
@@ -233,7 +242,12 @@ class GPManager:
 
         self.toolbox = base.Toolbox()
 
-        self.toolbox.register("expr", gp.genHalfAndHalf, pset=self.pset, min_=init_min, max_=init_max)
+        if self.tree_mode == 'stvgp':
+            from src.stvgp.generator import TypedGenerator, gen_half_and_half
+            generator = TypedGenerator(self.pset)
+            self.toolbox.register("expr", gen_half_and_half, generator, init_min, init_max)
+        else:
+            self.toolbox.register("expr", gp.genHalfAndHalf, pset=self.pset, min_=init_min, max_=init_max)
         self.toolbox.register("individual", tools.initIterate, creator.Individual, self.toolbox.expr)
         self.toolbox.register("population", tools.initRepeat, list, self.toolbox.individual)
         self.toolbox.register("compile", gp.compile, pset=self.pset)
@@ -247,8 +261,11 @@ class GPManager:
 
         self.toolbox.register("mate", custom_cxOnePoint)
 
-        self.toolbox.register("expr_mut", gp.genFull, min_=0, max_=2)
-        self.toolbox.register("mutate", custom_mixed_mutation, pset=self.pset, expr_mut=self.toolbox.expr_mut)
+        if self.tree_mode == 'stvgp':
+            self.toolbox.register("mutate", stvgp_mixed_mutation, pset=self.pset, generator=generator)
+        else:
+            self.toolbox.register("expr_mut", gp.genFull, min_=0, max_=2)
+            self.toolbox.register("mutate", custom_mixed_mutation, pset=self.pset, expr_mut=self.toolbox.expr_mut)
 
         # 族譜記錄 (trace_lineage 用) 與樹深度上限
         self.history = tools.History()
@@ -263,9 +280,11 @@ class GPManager:
     # 存活選擇去重
     # ------------------------------------------------------------------
     def _key(self, ind) -> str:
-        """結構鍵：樹字串，常數四捨五入到 dedup_const_round 位"""
+        """結構鍵：樹字串，常數四捨五入到 dedup_const_round 位
+        (stvgp 的常數尺度從 0.001 到 60 不等，改用 dedup_const_round + 1 位有效數字)"""
         r = self.const_round
-        return _FLOAT.sub(lambda m: f"{float(m.group()):.{r}f}", str(ind))
+        fmt = f".{r + 1}g" if self.tree_mode == 'stvgp' else f".{r}f"
+        return _FLOAT.sub(lambda m: format(float(m.group()), fmt), str(ind))
 
     def _unique_best(self, individuals, k):
         """依 fitness 由高到低，回傳最多 k 個不重複的個體 (同分取較短的樹)。
@@ -381,8 +400,11 @@ class GPManager:
                 score = float(self.val_evaluator.evaluate_tree(self.toolbox.compile(expr=ind), ind)[0])
                 self.val_cache[key] = score if np.isfinite(score) else -float('inf')
             score = self.val_cache[key]
-            if self.champion_rule == 'min_train_val':
-                score = min(score, float(ind.fitness.values[0]))
+            by_rule = {'val': score, 'min_train_val': min(score, float(ind.fitness.values[0]))}
+            for rule, s in by_rule.items():
+                if s > self.champions[rule][0]:
+                    self.champions[rule] = (s, self.toolbox.clone(ind))
+            score = by_rule[self.champion_rule]
             if score > cur_best:
                 cur_best, cur_ind = score, ind
 

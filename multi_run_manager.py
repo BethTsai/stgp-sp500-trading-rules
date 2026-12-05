@@ -23,7 +23,7 @@ import time
 from src.tree_simplifier import export_simplified_trees_to_txt, generate_llm_prompt_file
 
 # 專案模組 (樣本外評估與畫圖用；不會觸發 main.py 的初始化)
-from src.primitives import create_primitive_set
+from src.primitives import build_pset, data_file
 from src.data_provider import DataProvider
 from src.evaluator import FitnessEvaluator
 from src.moo_selection import pick_moo_individual, resolve_method
@@ -71,7 +71,7 @@ def get_moo_strategy_individual(front, method, config=None):
     elif method == "oos":
         val_dp = DataProvider(config=config, mode='val')
         val_evaluator = FitnessEvaluator(data_provider=val_dp, config=config)
-        pset = create_primitive_set(val_dp.feature_cols, config['features'].get('erc_range', [-100.0, 100.0]))
+        pset = build_pset(config, val_dp.feature_cols)
         
         feature_array = val_dp.full_features_list
         close_prices = val_dp.full_close
@@ -232,7 +232,7 @@ def main():
         study_root = project_root / "gp_experiment_studies" / f"study_{timestamp}"
         study_root.mkdir(parents=True, exist_ok=True)
     
-    pkl_path = project_root / base_config['data']['file_path']
+    pkl_path = project_root / data_file(base_config)
     if not pkl_path.exists():
         print(f"❌ 找不到特徵檔 {pkl_path}，請先執行 data_pipeline/features_pit.py (見 data/README.md)")
         return
@@ -413,7 +413,7 @@ if __name__ == '__main__':
         
         train_times = train_dp.data['close'].index
         
-        pset = create_primitive_set(test_dp.feature_cols, final_config['evolution'].get('erc_range', [-100.0, 100.0]))
+        pset = build_pset(final_config, test_dp.feature_cols)
 
         curves_data = {}
         train_curves_data = {}

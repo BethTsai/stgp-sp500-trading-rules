@@ -30,6 +30,33 @@ def get_feature_type(col_name: str):
 
     return float
 
+def tree_mode(config: dict) -> str:
+    """config.tree.mode："stgp" (預設，本檔的算子集) 或 "stvgp" (src/stvgp)。"""
+    mode = (config.get('tree') or {}).get('mode', 'stgp')
+    if mode not in ('stgp', 'stvgp'):
+        raise ValueError(f"tree.mode 不支援: {mode} (可用: stgp / stvgp)")
+    return mode
+
+def data_file(config: dict) -> str:
+    """實際使用的特徵檔：stvgp 模式用 tree.stvgp.file_path，否則 data.file_path。"""
+    if tree_mode(config) == 'stvgp':
+        return config['tree']['stvgp']['file_path']
+    return config['data']['file_path']
+
+def tree_max_depth(config: dict) -> int:
+    """stvgp 模式可用 tree.stvgp.max_depth 覆寫 evolution.max_depth。"""
+    depth = config.get('evolution', {}).get('max_depth', 7)
+    if tree_mode(config) == 'stvgp':
+        depth = config['tree']['stvgp'].get('max_depth', depth)
+    return int(depth)
+
+def build_pset(config: dict, feature_cols: list):
+    """依 config.tree.mode 建立算子集；訓練、驗證、測試都必須經由這裡。"""
+    if tree_mode(config) == 'stvgp':
+        from src.stvgp.primitives import create_stvgp_pset
+        return create_stvgp_pset(feature_cols, config)
+    return create_primitive_set(feature_cols, config['features'].get('erc_range', [-100.0, 100.0]))
+
 def create_primitive_set(feature_cols: list, erc_range: list):
     """建立 PrimitiveSetTyped：輸入為各特徵 (依名稱決定型別)，輸出為 bool。"""
     in_types = [get_feature_type(col) for col in feature_cols]

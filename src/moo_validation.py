@@ -20,7 +20,7 @@ from deap import gp
 
 from src.data_provider import DataProvider
 from src.evaluator import FitnessEvaluator
-from src.primitives import create_primitive_set
+from src.primitives import build_pset
 
 # moo_validation 區塊的預設值；config 沒寫的鍵一律用這裡
 MOO_VALIDATION_DEFAULTS = {
@@ -109,7 +109,7 @@ class MOOValidator:
             self.train_eval = FitnessEvaluator(data_provider=self.train_dp, config=tcfg)
 
         # 編譯用的 pset：與 val_dp 的特徵順序對齊 (和 multi_run_manager 的 oos 挑選做法相同)
-        self.pset = create_primitive_set(self.val_dp.feature_cols, config['features'].get('erc_range', [-100.0, 100.0]))
+        self.pset = build_pset(config, self.val_dp.feature_cols)
 
         self._cache = {}          # str(個體) -> dict(val=, train=, val_vec=)
 

@@ -6,6 +6,7 @@
 python data_pipeline/universe_data_build.py                # -> data/processed/universe_raw.pkl
 python data_pipeline/features_pit.py --stage 27 --market   # -> data/processed/features_stage27.pkl
 python data_pipeline/features_pit.py --stage 55 --market   # -> data/processed/features_stage55.pkl
+python data_pipeline/features_stvgp.py --stage 55          # -> data/processed/features_stvgp55.pkl (config 的 tree.mode: "stvgp" 使用)
 ```
 
 ## 資料夾結構

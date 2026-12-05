@@ -13,7 +13,16 @@ class DataProvider:
         self.config = config
         self.mode = mode
 
-        data_path = config['data']['file_path']
+        # stvgp 模式用自己的特徵檔與輸入清單，並在每個切割起點之前多保留 history 根給時間視窗
+        from src.primitives import tree_mode
+        stvgp = None
+        history = 0
+        if tree_mode(config) == 'stvgp':
+            from src.stvgp.primitives import stvgp_settings, history_bars
+            stvgp = stvgp_settings(config)
+            history = history_bars(config)
+
+        data_path = stvgp['file_path'] if stvgp else config['data']['file_path']
         logging.info(f"💾 DataProvider: 準備載入 {data_path} ...")
 
         import gzip
@@ -75,9 +84,15 @@ class DataProvider:
         if end_ts == end_ts.normalize():
             end_ts = end_ts + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
         self.data = {}
+        before = {}   # 起點之前的 history 根 (只有 stvgp 模式)
         for feat_name, df in full_dataset.items():
             available_symbols = [s for s in target_symbols if s in df.columns]
             self.data[feat_name] = df.loc[pd.Timestamp(start_date):end_ts, available_symbols]
+            if history:
+                first = df.index.searchsorted(pd.Timestamp(start_date))
+                if first < history:
+                    raise ValueError(f"{start_date} 之前只有 {first} 根 K 棒，時間視窗需要 {history} 根")
+                before[feat_name] = df.iloc[first - history:first][available_symbols].to_numpy(copy=True)
 
         # 只保留切片後的資料，釋放完整資料集的記憶體
         del full_dataset
@@ -89,16 +104,31 @@ class DataProvider:
         all_features = sorted([k for k in self.data.keys() if k not in exclude_cols])
 
         # 依 config.features.selected_features_exact 精確挑選特徵 (空 = 使用全部特徵)
-        exact_names = config.get('features', {}).get('selected_features_exact', [])
+        if stvgp:
+            from data_pipeline.features_stvgp import INPUT_MAIN, INPUT_ALT
+            inputs = {'main': INPUT_MAIN, 'alt': INPUT_ALT}
+            if stvgp.get('inputs', 'main') not in inputs:
+                raise ValueError(f"tree.stvgp.inputs 不支援: {stvgp['inputs']} (可用: main / alt)")
+            exact_names = list(inputs[stvgp.get('inputs', 'main')])
+        else:
+            exact_names = config.get('features', {}).get('selected_features_exact', [])
         if exact_names:
             from src.feature_utils import select_features_exact, check_feature_scales
             self.feature_cols = select_features_exact(all_features, exact_names)
-            if config.get('features', {}).get('enforce_unit_scale', True):
+            if not stvgp and config.get('features', {}).get('enforce_unit_scale', True):
                 check_feature_scales(self.feature_cols, self.data)
             logging.info(f"🎯 精確名稱比對：使用 {len(self.feature_cols)} 個特徵: {self.feature_cols}")
         else:
             self.feature_cols = all_features
             logging.info(f"🔍 未啟用特徵篩選，載入全部 {len(self.feature_cols)} 個特徵。")
+
+        if stvgp:
+            # 常數範圍依 representation 決定，特徵檔拿錯時不會報錯只會學不到東西，所以在此檢查
+            bounded = all(self.data[c].values.min() >= -0.5 and self.data[c].values.max() <= 1.0
+                          for c in self.feature_cols)
+            if bounded != (stvgp['representation'] == 'percentile'):
+                raise ValueError(f"特徵檔 {data_path} 的數值範圍和 tree.stvgp.representation = "
+                                 f"{stvgp['representation']} 不符")
 
         first_feat = self.feature_cols[0]
         self.total_length = len(self.data[first_feat])
@@ -117,7 +147,12 @@ class DataProvider:
         self.full_market_returns[np.isnan(self.full_market_returns) | np.isinf(self.full_market_returns)] = 0.0
 
         # 特徵依 GP 函數的參數順序排成 list
-        self.full_features_list = [self.data[col].values for col in self.feature_cols]
+        # stvgp 模式：每個特徵陣列前面接 history 根歷史 (長度 history + T)；聚合算子輸出時去掉，訊號仍是 (T, N)
+        self.history = history
+        if history:
+            self.full_features_list = [np.concatenate([before[col], self.data[col].values]) for col in self.feature_cols]
+        else:
+            self.full_features_list = [self.data[col].values for col in self.feature_cols]
 
         self._cached_windows = None
         self._cached_seed_state = None
@@ -172,7 +207,7 @@ class DataProvider:
             close_chunk = self.full_close[start_idx:end_idx, :]
             eval_price_chunk = self.full_eval_price[start_idx:end_idx, :]
             market_chunk = self.full_market_returns[start_idx:end_idx, :]
-            feat_chunk = [f[start_idx:end_idx, :] for f in self.full_features_list]
+            feat_chunk = [f[start_idx:end_idx + self.history, :] for f in self.full_features_list]
             active_chunk = self.full_active[start_idx:end_idx, :] if self.full_active is not None else None
 
             windows.append({

@@ -41,6 +41,8 @@ from pathlib import Path
 
 import yaml
 
+from src.primitives import data_file, tree_mode
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 STUDIES_DIR = PROJECT_ROOT / "gp_experiment_studies"
 ROLLING_DIR = STUDIES_DIR / "rolling"
@@ -83,7 +85,11 @@ def build_windows(first_test_year, last_test_year, train_years, val_years=1):
 
 def auto_tag(cfg):
     """由 config 產生資料夾標籤，例如 features_stage27_calendar_half_lr0.2"""
-    data = Path(cfg['data']['file_path']).stem
+    data = Path(data_file(cfg)).stem
+    if tree_mode(cfg) == 'stvgp':
+        s = cfg['tree']['stvgp']
+        aggs = s.get('aggregators') or []
+        data += f"_{s.get('types', 'financial')}_{s.get('inputs', 'main')}" + ('_lastonly' if aggs == ['last'] else '')
     mode = cfg.get('rsfgp', {}).get('window_mode', 'bars')
     lr = cfg.get('fitness', {}).get('min_long_ratio')
     return f"{data}_{mode}_lr{lr}"
@@ -99,7 +105,10 @@ def append_experiment_log(root, cfg, rows, args):
     years = sorted(rows)
     ok = sum(rows[y].get('status') == 'ok' for y in years)
     feats = cfg.get('features', {}).get('selected_features_exact') or []
-    line = (f"| {root.name} | {datetime.now():%Y-%m-%d} | {Path(cfg['data']['file_path']).name} "
+    if tree_mode(cfg) == 'stvgp':
+        from data_pipeline.features_stvgp import INPUT_ALT, INPUT_MAIN
+        feats = INPUT_ALT if cfg['tree']['stvgp'].get('inputs') == 'alt' else INPUT_MAIN
+    line = (f"| {root.name} | {datetime.now():%Y-%m-%d} | {Path(data_file(cfg)).name} "
             f"| {cfg.get('rsfgp', {}).get('window_mode', 'bars')} | {cfg.get('fitness', {}).get('min_long_ratio')} "
             f"| {len(feats) or 'all'} | {args.train_years}y/{args.val_years}y |{years[0]}–{years[-1]} | {args.runs} "
             f"| {ok}/{len(years)} ok | |\n")

@@ -33,6 +33,7 @@ data/*
 checkpoints/*
 !checkpoints/.gitkeep
 gp_experiment_studies/
+experiments
 
 # Generated files anywhere in the tree (models, data, plots, HTML reports)
 *.pkl
